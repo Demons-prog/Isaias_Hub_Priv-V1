@@ -400,11 +400,12 @@ local function EquipOwned(matchFn, count)
     local eq = GetEquipRemote()
     if not folder or not eq then return 0 end
     local equipped = GetEquippedSet()
-    local n = 0
+    local n, targets = 0, {}
     local function visit(item)
         if n < count and matchFn(string.lower(item.Name)) then
             if not equipped[item] then CallRemote(eq, "equipPet", item) end
             n = n + 1
+            targets[#targets + 1] = item
         end
     end
     for _, sub in ipairs(folder:GetChildren()) do
@@ -413,14 +414,31 @@ local function EquipOwned(matchFn, count)
             for _, it in ipairs(sub:GetChildren()) do visit(it) end
         end
     end
-    return n
+    return n, targets
+end
+
+-- true si alguno de los pets/auras dados ya figura como equipado
+local function AnyEquipped(list)
+    local set = GetEquippedSet()
+    for _, p in ipairs(list) do
+        if set[p] then return true end
+    end
+    return false
 end
 
 -- Automático: equipa cualquier pet/aura con "rebirth" o "renac" en el nombre (hasta 12). Sin opciones.
+-- Reintenta hasta 3 veces y espera a que el juego los marque como equipados antes de seguir.
 local function EquipRebirthBoost()
-    local found = EquipOwned(function(name)
-        return string.find(name, "rebirth", 1, true) ~= nil or string.find(name, "renac", 1, true) ~= nil
-    end, 12)
+    local found = 0
+    for _ = 1, 3 do
+        local n, targets = EquipOwned(function(name)
+            return string.find(name, "rebirth", 1, true) ~= nil or string.find(name, "renac", 1, true) ~= nil
+        end, 12)
+        found = n
+        if n == 0 or AnyEquipped(targets) then break end
+        task.wait(0.25)
+        if AnyEquipped(targets) then break end
+    end
     if found == 0 and not boostWarned then
         boostWarned = true
         Notify("Rebirth", "No se encontró ningún pet/aura de renacimientos en tu inventario.")
@@ -679,13 +697,20 @@ local function DoRebirthLoop(flagKey, usePacks, fast)
     task.spawn(function()
         while State.Alive and State[flagKey] do
             if usePacks then pcall(EquipPetsByName, REBIRTH_PACK_PETS, 12) end
-            task.wait(fast and 0.1 or 0.5)
+            if State.ReequipWeightAfterRebirth then pcall(EquipWeightOnce) end -- sin pesa no suben las reps
+            task.wait(fast and 0.35 or 0.5) -- deja que el juego registre los pets antes de farmear
             local _, reb = GetStats()
             local need = GetRequiredStrength(reb)
             local batch, delay = fast and 100 or 31, fast and 0.01 or 0.05
+            local tick = 0
             while State.Alive and State[flagKey] do
                 local str = GetStats()
                 if str >= need then break end
+                tick = tick + 1
+                if fast and tick % 25 == 0 then -- si hay mucho lag, frena para no saturar el servidor
+                    local ok, ping = pcall(function() return Stats.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+                    if ok and ping and ping > 500 then task.wait(0.2) end
+                end
                 FireRep(batch)
                 task.wait(delay)
             end
