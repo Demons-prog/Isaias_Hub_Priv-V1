@@ -45,7 +45,7 @@ local State = {
     AutoKillWhitelist = {}, -- por UserId
     FastPunch = false, SpamPack = false, SpamPackType = "dano", ShowHealth = false,
     RebirthBoost = true, BoostTerms = {}, AntiLag = false,
-    ShowOwnHP = false, ShowBossHP = false,
+    ShowOwnHP = true, ShowBossHP = false,
     KillTarget = nil, KillTargetEnabled = false,
     AutoSpinWheel = false, AntiAFK = true,
     Noclip = false, InfJump = false,
@@ -417,7 +417,8 @@ local function EquipOwned(matchFn, count)
 end
 
 -- Sin texto escrito busca cualquier pet/aura con "rebirth" en el nombre
-local function EquipRebirthBoost()
+-- count = cuántos equipar como máximo (normal: 3; Fast Rebirth: 12 = todos los que tengas)
+local function EquipRebirthBoost(count)
     local terms = State.BoostTerms
     local custom = terms and next(terms) ~= nil
     local found = EquipOwned(function(name)
@@ -427,8 +428,8 @@ local function EquipRebirthBoost()
             end
             return false
         end
-        return string.find(name, "rebirth", 1, true) ~= nil
-    end, 3)
+        return string.find(name, "rebirth", 1, true) ~= nil or string.find(name, "renac", 1, true) ~= nil
+    end, count or 3)
     if found == 0 and not boostWarned then
         boostWarned = true
         Notify("Rebirth", "No se encontró pet/aura 2x. Escribe su nombre en la pestaña Rebirths.")
@@ -699,9 +700,14 @@ local function DoRebirthLoop(flagKey, usePacks, fast)
             end
             if not (State.Alive and State[flagKey]) then break end
 
-            if State.RebirthBoost then
+            -- Fast Rebirth: ya con la fuerza lista, equipa SIEMPRE todos los pets x2 de renacimientos
+            -- (los de repetición se equiparon antes, al inicio del ciclo). Los demás modos usan el interruptor.
+            if fast then
+                pcall(EquipRebirthBoost, 12)
+                task.wait(0.4)
+            elseif State.RebirthBoost then
                 pcall(EquipRebirthBoost)
-                task.wait(fast and 0.2 or 0.4)
+                task.wait(0.4)
             end
 
             local before = select(2, GetStats())
@@ -1043,7 +1049,7 @@ function HP.Format(n)
         i = i + 1
     end
     local s
-    if i == 1 then s = tostring(math.floor(n))
+    if i == 1 and n >= 100 then s = tostring(math.floor(n))
     else s = string.format("%.2f", n):gsub("%.?0+$", "") end
     return (neg and "-" or "") .. s .. HP_SUFFIXES[i]
 end
@@ -1147,6 +1153,170 @@ local function SetAntiLag(on)
         if antiLagGui then pcall(function() antiLagGui:Destroy() end); antiLagGui = nil end
         pcall(function() RunService:Set3dRenderingEnabled(true) end)
     end
+end
+
+-- === VENTANA ARRASTRABLE (mouse y táctil) ===
+-- Arrastra la ventana tomándola de la barra de arriba o del título.
+local function EnableWindowDrag()
+    local hubGui = GetHubGuiParent()
+    if not hubGui then return end
+    local win
+    for _, d in ipairs(hubGui:GetDescendants()) do
+        if d.Name == "Window" and d:IsA("GuiObject") then
+            local t = d:FindFirstChild("Title")
+            if t and t:IsA("TextLabel") and t.Text == "Isaías Hub Priv v2" then win = d; break end
+        end
+    end
+    if not win then return end
+
+    local handles = {}
+    local bar = win:FindFirstChild("Bar")
+    if bar then
+        handles[#handles + 1] = bar
+        for _, c in ipairs(bar:GetDescendants()) do
+            if c:IsA("GuiObject") and not c:IsA("GuiButton") then handles[#handles + 1] = c end
+        end
+    end
+    local title = win:FindFirstChild("Title")
+    if title then handles[#handles + 1] = title end
+
+    local dragging, startMouse, startPos = false, nil, nil
+    local function isPointer(i)
+        return i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch
+    end
+    for _, h in ipairs(handles) do
+        Track(h.InputBegan:Connect(function(input)
+            if not isPointer(input) then return end
+            dragging, startMouse, startPos = true, input.Position, win.Position
+            pcall(function() win.Draggable = false end) -- evita que se mueva doble
+        end))
+    end
+    Track(UIS.InputChanged:Connect(function(input)
+        if not dragging then return end
+        if input.UserInputType ~= Enum.UserInputType.MouseMovement and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        local d = input.Position - startMouse
+        win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+    end))
+    Track(UIS.InputEnded:Connect(function(input)
+        if dragging and isPointer(input) then
+            dragging = false
+            pcall(function() win.Draggable = true end)
+        end
+    end))
+end
+
+-- === CALCULADORA (renas, fuerza y durabilidad) ===
+-- Ritmo = promedio de los últimos 10 min (o lo que lleve de sesión); lo demás es proyección de ese ritmo.
+local CALC = {
+    File = "IsaiasHub_Calc.json",
+    Start = os.time(),
+    Window = 600,
+    Labels = {},
+    Str = { Log = {}, Last = nil, Warm = 0 },
+    Dur = { Log = {}, Last = nil, Warm = 0, Value = nil, Obj = nil, Scan = 0 },
+}
+
+function CALC.Load()
+    if not (isfile and readfile) then return end
+    pcall(function()
+        if not isfile(CALC.File) then return end
+        local data = HttpService:JSONDecode(readfile(CALC.File))
+        if type(data) ~= "table" then return end
+        for _, key in ipairs({ "Str", "Dur" }) do
+            if type(data[key]) == "table" then
+                for k, v in pairs(data[key]) do
+                    local kk, vv = tonumber(k), tonumber(v)
+                    if kk and vv then CALC[key].Log[kk] = vv end
+                end
+            end
+        end
+    end)
+end
+
+function CALC.Save()
+    if not writefile then return end
+    pcall(function()
+        local out = {}
+        for _, key in ipairs({ "Str", "Dur" }) do
+            out[key] = {}
+            for k, v in pairs(CALC[key].Log) do out[key][tostring(k)] = v end
+        end
+        writefile(CALC.File, HttpService:JSONEncode(out))
+    end)
+end
+
+function CALC.Prune() -- borra registros de más de 31 días
+    local limit = math.floor((os.time() - 31 * 86400) / 60)
+    for _, key in ipairs({ "Str", "Dur" }) do
+        for k in pairs(CALC[key].Log) do
+            if k < limit then CALC[key].Log[k] = nil end
+        end
+    end
+end
+
+function CALC.Sum(log, seconds)
+    local from = math.floor((os.time() - seconds) / 60)
+    local s = 0
+    for k, v in pairs(log) do
+        if k >= from then s = s + v end
+    end
+    return s
+end
+
+-- Busca el valor de durabilidad (nombre exacto "Durability" primero; si no, cualquiera con "durab")
+function CALC.FindDur()
+    local d = CALC.Dur
+    if d.Obj and d.Obj.Parent then return d.Obj end
+    d.Obj = nil
+    if os.clock() - d.Scan < 30 then return nil end
+    d.Scan = os.clock()
+    local ls = player:FindFirstChild("leaderstats")
+    local partial
+    for _, root in ipairs({ ls or player, player }) do
+        for _, v in ipairs(root:GetDescendants()) do
+            if v:IsA("IntValue") or v:IsA("NumberValue") or v:IsA("StringValue") then
+                local n = string.lower(v.Name)
+                if n == "durability" then d.Obj = v; return v end
+                if not partial and string.find(n, "durab", 1, true) then partial = v end
+            end
+        end
+    end
+    d.Obj = partial
+    return partial
+end
+
+function CALC.Count(m, cur) -- solo cuenta lo que sube (ignora las primeras lecturas)
+    m.Warm = m.Warm + 1
+    if m.Warm > 2 and m.Last and cur > m.Last then
+        local b = math.floor(os.time() / 60)
+        m.Log[b] = (m.Log[b] or 0) + (cur - m.Last)
+    end
+    m.Last = cur
+end
+
+function CALC.Tick()
+    CALC.Count(CALC.Str, (GetStats()))
+    local dv = CALC.FindDur()
+    if dv then
+        CALC.Dur.Value = ToNum(dv.Value)
+        CALC.Count(CALC.Dur, CALC.Dur.Value)
+    end
+end
+
+function CALC.Lines(current, log)
+    if current == nil then return { "No se encontró este valor.", "", "", "", "" } end
+    local head = "Actual: " .. HP.Format(current)
+    local elapsed = os.time() - CALC.Start
+    if elapsed < 60 then return { head, "Calculando ritmo... (espera 1 min)", "", "", "" } end
+    local win = math.min(CALC.Window, elapsed)
+    local rate = CALC.Sum(log, win) / win * 3600
+    return {
+        head,
+        "Por hora: +" .. HP.Format(rate),
+        "Por día: +" .. HP.Format(rate * 24),
+        "Por semana: +" .. HP.Format(rate * 168),
+        "Por mes (30 d): +" .. HP.Format(rate * 720),
+    }
 end
 
 -- === UI (Elerium) ===
@@ -1407,7 +1577,7 @@ TabMisc:AddSwitch("Noclip", function(e)
     if e then RefreshNoclipParts() end
 end)
 TabMisc:AddSwitch("Salto infinito", function(e) State.InfJump = e end)
-TabMisc:AddSwitch("Barra de vida sobre mi cabeza", function(e) State.ShowOwnHP = e end)
+Switch(TabMisc, "Barra de vida sobre mi cabeza", true, function(e) State.ShowOwnHP = e end)
 Switch(TabMisc, "Anti AFK", true, function(e) State.AntiAFK = e end)
 TabMisc:AddSwitch("Auto Spin Wheel", function(e) State.AutoSpinWheel = e end)
 TabMisc:AddTextBox("WalkSpeed", function(t)
@@ -1473,6 +1643,37 @@ TabRenas:AddButton("Reiniciar contador", function()
     Notify("Renas", "Contador reiniciado.")
 end)
 
+-- 8b. CALCULADORA
+local TabCalc = window:AddTab("Calculadora")
+for _, sec in ipairs({ { "Renas", "RENAS" }, { "Str", "FUERZA" }, { "Dur", "DURABILIDAD" } }) do
+    TabCalc:AddLabel("— " .. sec[2] .. " —")
+    CALC.Labels[sec[1]] = {}
+    for i = 1, 5 do CALC.Labels[sec[1]][i] = TabCalc:AddLabel("...") end
+end
+TabCalc:AddLabel("Ritmo = promedio de los últimos 10 min")
+
+function CALC.Refresh()
+    pcall(CALC.Tick)
+    local sets = {
+        { "Renas", RenaCounter.Source and RenaCounter.Total or nil, RenaCounter.Log },
+        { "Str", CALC.Str.Last, CALC.Str.Log },
+        { "Dur", CALC.Dur.Value, CALC.Dur.Log },
+    }
+    for _, s in ipairs(sets) do
+        local lines = CALC.Lines(s[2], s[3])
+        for i, lbl in ipairs(CALC.Labels[s[1]]) do SetLabelText(lbl, lines[i] or "") end
+    end
+end
+
+TabCalc:AddButton("Actualizar ahora", function() CALC.Refresh() end)
+TabCalc:AddButton("Reiniciar calculadora", function()
+    CALC.Str.Log, CALC.Dur.Log, RenaCounter.Log = {}, {}, {}
+    CALC.Start = os.time()
+    CALC.Save(); RenaSave()
+    CALC.Refresh()
+    Notify("Calculadora", "Reiniciada.")
+end)
+
 -- 9. AJUSTES
 local TabSet = window:AddTab("Ajustes")
 TabSet:AddSwitch("Modo bajos gráficos", function(e)
@@ -1500,6 +1701,7 @@ end
 local function Destroy()
     pcall(SetAntiLag, false)
     pcall(HP.ClearBars)
+    pcall(CALC.Save)
     State.Alive = false
     for k, v in pairs(State) do
         if type(v) == "boolean" and k ~= "Alive" then State[k] = false end
@@ -1516,6 +1718,7 @@ env.IsaiasHubDestroy = Destroy
 TabSet:AddButton("Cerrar y detener todo", Destroy)
 
 TabFarm:Show()
+pcall(EnableWindowDrag)
 
 -- === CONEXIONES ===
 local noclipClock = 0
@@ -1662,6 +1865,22 @@ task.spawn(function()
             end
         end)
         task.wait(0.2)
+    end
+end)
+
+-- === CALCULADORA (bucle) ===
+task.spawn(function()
+    CALC.Load()
+    local n = 0
+    while State.Alive do
+        pcall(CALC.Refresh)
+        n = n + 3
+        if n >= 30 then
+            n = 0
+            pcall(CALC.Prune)
+            CALC.Save()
+        end
+        task.wait(3)
     end
 end)
 
