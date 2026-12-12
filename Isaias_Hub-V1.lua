@@ -416,23 +416,14 @@ local function EquipOwned(matchFn, count)
     return n
 end
 
--- Sin texto escrito busca cualquier pet/aura con "rebirth" en el nombre
--- count = cuántos equipar como máximo (normal: 3; Fast Rebirth: 12 = todos los que tengas)
-local function EquipRebirthBoost(count)
-    local terms = State.BoostTerms
-    local custom = terms and next(terms) ~= nil
+-- Automático: equipa cualquier pet/aura con "rebirth" o "renac" en el nombre (hasta 12). Sin opciones.
+local function EquipRebirthBoost()
     local found = EquipOwned(function(name)
-        if custom then
-            for t in pairs(terms) do
-                if string.find(name, t, 1, true) then return true end
-            end
-            return false
-        end
         return string.find(name, "rebirth", 1, true) ~= nil or string.find(name, "renac", 1, true) ~= nil
-    end, count or 3)
+    end, 12)
     if found == 0 and not boostWarned then
         boostWarned = true
-        Notify("Rebirth", "No se encontró pet/aura 2x. Escribe su nombre en la pestaña Rebirths.")
+        Notify("Rebirth", "No se encontró ningún pet/aura de renacimientos en tu inventario.")
     end
     return found
 end
@@ -700,15 +691,10 @@ local function DoRebirthLoop(flagKey, usePacks, fast)
             end
             if not (State.Alive and State[flagKey]) then break end
 
-            -- Fast Rebirth: ya con la fuerza lista, equipa SIEMPRE todos los pets x2 de renacimientos
-            -- (los de repetición se equiparon antes, al inicio del ciclo). Los demás modos usan el interruptor.
-            if fast then
-                pcall(EquipRebirthBoost, 12)
-                task.wait(0.4)
-            elseif State.RebirthBoost then
-                pcall(EquipRebirthBoost)
-                task.wait(0.4)
-            end
+            -- Con la fuerza lista, equipa solo los pets/auras x2 de renacimientos (en todos los modos).
+            -- Los de repetición se equiparon antes, al inicio del ciclo.
+            pcall(EquipRebirthBoost)
+            task.wait(0.4)
 
             local before = select(2, GetStats())
             local rr = FindRemote("rebirth", { "rEvents" }, { "rebirthRemote" })
@@ -1407,9 +1393,7 @@ end
 RebirthSwitch("Auto Rebirth Normal", "AutoFarmingNormal", false, false)
 RebirthSwitch("Auto Rebirth Packs", "AutoFarmingRebirth", true, false)
 RebirthSwitch("Fast Rebirth", "FastRebirth", true, true)
-TabReb:AddLabel("— Pet/Aura 2x renacimientos —")
-Switch(TabReb, "Equipar pet/aura 2x al renacer", true, function(e) State.RebirthBoost = e end)
-TabReb:AddTextBox("Nombre pet/aura (vacío = auto)", function(t) State.BoostTerms = ParseNames(t) end)
+TabReb:AddLabel("Pets/auras x2 de renacimientos: se equipan solos")
 
 -- 3. BOSSES
 local TabBoss = window:AddTab("Bosses")
