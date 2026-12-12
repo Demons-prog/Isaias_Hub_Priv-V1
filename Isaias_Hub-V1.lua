@@ -3,6 +3,8 @@
 -- UI: Elerium v2 | Créditos: Isaías
 -- Novedades: medidor de ping/FPS, remotes y objetos en caché,
 -- menos escaneos del workspace, bucles más ligeros.
+-- + Fast Punch, vida de jugadores, selector de objetivo, Spam Pack,
+--   pet/aura 2x al renacer y Anti Lag (pantalla negra).
 --==================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -23,7 +25,7 @@ local StarterGui = game:GetService("StarterGui")
 local HttpService = game:GetService("HttpService")
 local player = Players.LocalPlayer
 
--- === WHITELIST ===
+-- === JUEGO ===
 local MUSCLE_LEGENDS_PLACE_ID = 3623096087
 
 if game.PlaceId ~= MUSCLE_LEGENDS_PLACE_ID then
@@ -41,6 +43,8 @@ local State = {
     AutoFarmingNormal = false, AutoFarmingRebirth = false, FastRebirth = false,
     AutoKill = false, AutoWhitelistFriends = true,
     AutoKillWhitelist = {}, -- por UserId
+    FastPunch = false, SpamPack = false, ShowHealth = false,
+    RebirthBoost = true, BoostTerms = {}, AntiLag = false,
     KillTarget = nil, KillTargetEnabled = false,
     AutoSpinWheel = false, AntiAFK = true,
     Noclip = false, InfJump = false,
@@ -386,6 +390,99 @@ local function EquipChaosPack(tipo)
     elseif tipo == "dano" then EquipPetsByName(CHAOS_DAMAGE, 12) end
 end
 
+-- === PET/AURA 2x RENACIMIENTOS ===
+local boostWarned = false
+
+-- Equipa hasta "count" pets/auras cuyo nombre (en minúsculas) cumpla matchFn
+local function EquipOwned(matchFn, count)
+    local folder = player:FindFirstChild("petsFolder")
+    local eq = GetEquipRemote()
+    if not folder or not eq then return 0 end
+    local equipped = GetEquippedSet()
+    local n = 0
+    local function visit(item)
+        if n < count and matchFn(string.lower(item.Name)) then
+            if not equipped[item] then CallRemote(eq, "equipPet", item) end
+            n = n + 1
+        end
+    end
+    for _, sub in ipairs(folder:GetChildren()) do
+        visit(sub)
+        if sub:IsA("Folder") then
+            for _, it in ipairs(sub:GetChildren()) do visit(it) end
+        end
+    end
+    return n
+end
+
+-- Sin texto escrito busca cualquier pet/aura con "rebirth" en el nombre
+local function EquipRebirthBoost()
+    local terms = State.BoostTerms
+    local custom = terms and next(terms) ~= nil
+    local found = EquipOwned(function(name)
+        if custom then
+            for t in pairs(terms) do
+                if string.find(name, t, 1, true) then return true end
+            end
+            return false
+        end
+        return string.find(name, "rebirth", 1, true) ~= nil
+    end, 3)
+    if found == 0 and not boostWarned then
+        boostWarned = true
+        Notify("Rebirth", "No se encontró pet/aura 2x. Escribe su nombre en la pestaña Rebirths.")
+    end
+    return found
+end
+
+-- === FAST PUNCH / SPAM PACK ===
+local fastPunchRunning = false
+local function StartFastPunch()
+    if fastPunchRunning then return end
+    fastPunchRunning = true
+    task.spawn(function()
+        while State.Alive and State.FastPunch do
+            if (Perf.Ping or 0) <= 500 then -- se pausa si hay mucho lag
+                local ev = GetMuscleEvent()
+                if ev then
+                    pcall(function()
+                        for _ = 1, 6 do
+                            ev:FireServer("punch", "leftHand")
+                            ev:FireServer("punch", "rightHand")
+                        end
+                    end)
+                end
+                local char, hum = player.Character, GetHum()
+                if char and hum and hum.Health > 0 then
+                    local punch = char:FindFirstChild("Punch")
+                    if not punch then
+                        local bp = player:FindFirstChild("Backpack")
+                        punch = bp and bp:FindFirstChild("Punch")
+                        if punch then pcall(function() hum:EquipTool(punch) end) end
+                    end
+                    if punch and punch.Parent == char then pcall(function() punch:Activate() end) end
+                end
+            end
+            task.wait(0.03)
+        end
+        fastPunchRunning = false
+    end)
+end
+
+-- Mantiene equipado el pack de Daño (no reenvía las pets que ya están puestas)
+local spamPackRunning = false
+local function StartSpamPack()
+    if spamPackRunning then return end
+    spamPackRunning = true
+    task.spawn(function()
+        while State.Alive and State.SpamPack do
+            pcall(EquipChaosPack, "dano")
+            task.wait(2)
+        end
+        spamPackRunning = false
+    end)
+end
+
 -- === POSICIONES / TAGS ===
 local function PosOf(inst)
     if not inst then return nil end
@@ -600,6 +697,11 @@ local function DoRebirthLoop(flagKey, usePacks, fast)
                 task.wait(delay)
             end
             if not (State.Alive and State[flagKey]) then break end
+
+            if State.RebirthBoost then
+                pcall(EquipRebirthBoost)
+                task.wait(fast and 0.2 or 0.4)
+            end
 
             local before = select(2, GetStats())
             local rr = FindRemote("rebirth", { "rEvents" }, { "rebirthRemote" })
@@ -924,6 +1026,58 @@ local function StartChristmasSpots()
     end)
 end
 
+-- === ANTI LAG (pantalla negra) ===
+local antiLagGui = nil
+
+local function GetHubGuiParent()
+    local cg = game:GetService("CoreGui")
+    local parents = { cg }
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then parents[#parents + 1] = h end
+    end
+    for _, par in ipairs(parents) do
+        local g = par:FindFirstChild("imgui")
+        if g then return g, par end
+    end
+    return nil, parents[#parents]
+end
+
+local function SetAntiLag(on)
+    State.AntiLag = on and true or false
+    if on then
+        if antiLagGui then return end
+        pcall(function()
+            local hubGui, parent = GetHubGuiParent()
+            if hubGui then pcall(function() hubGui.DisplayOrder = 10 end) end -- el menú queda encima
+            local gui = Instance.new("ScreenGui")
+            gui.Name = "IsaiasAntiLag"
+            gui.IgnoreGuiInset = true
+            gui.ResetOnSpawn = false
+            gui.DisplayOrder = -10
+            local f = Instance.new("Frame")
+            f.Size = UDim2.fromScale(1, 1)
+            f.BackgroundColor3 = Color3.new(0, 0, 0)
+            f.BorderSizePixel = 0
+            f.Parent = gui
+            local t = Instance.new("TextLabel")
+            t.Size = UDim2.new(1, 0, 0, 30)
+            t.Position = UDim2.new(0, 0, 1, -40)
+            t.BackgroundTransparency = 1
+            t.TextColor3 = Color3.fromRGB(120, 120, 120)
+            t.TextSize = 16
+            t.Text = "Anti Lag activo"
+            t.Parent = f
+            gui.Parent = parent
+            antiLagGui = gui
+        end)
+        pcall(function() RunService:Set3dRenderingEnabled(false) end) -- deja de dibujar el mundo
+    else
+        if antiLagGui then pcall(function() antiLagGui:Destroy() end); antiLagGui = nil end
+        pcall(function() RunService:Set3dRenderingEnabled(true) end)
+    end
+end
+
 -- === UI (Elerium) ===
 local window = library:AddWindow("Isaías Hub Priv v2", {
     main_color = Color3.fromRGB(170, 20, 20),
@@ -956,6 +1110,7 @@ local TabFarm = window:AddTab("Farm")
 TabFarm:AddLabel("— RENDIMIENTO —")
 local pingLabel = TabFarm:AddLabel("Ping: ...")
 local fpsLabel = TabFarm:AddLabel("FPS: ...")
+TabFarm:AddSwitch("Anti Lag (pantalla negra)", function(e) SetAntiLag(e) end)
 TabFarm:AddLabel("— REPS —")
 
 local REP_OPTIONS = {
@@ -1011,6 +1166,9 @@ end
 RebirthSwitch("Auto Rebirth Normal", "AutoFarmingNormal", false, false)
 RebirthSwitch("Auto Rebirth Packs", "AutoFarmingRebirth", true, false)
 RebirthSwitch("Fast Rebirth", "FastRebirth", true, true)
+TabReb:AddLabel("— Pet/Aura 2x renacimientos —")
+Switch(TabReb, "Equipar pet/aura 2x al renacer", true, function(e) State.RebirthBoost = e end)
+TabReb:AddTextBox("Nombre pet/aura (vacío = auto)", function(t) State.BoostTerms = ParseNames(t) end)
 
 -- 3. BOSSES
 local TabBoss = window:AddTab("Bosses")
@@ -1047,8 +1205,106 @@ Switch(TabPly, "Auto whitelist de amigos", true, function(e)
     if e then AddFriendsToWhitelist() end
 end)
 TabPly:AddSwitch("Auto Kill (todos menos whitelist)", function(e) State.AutoKill = e end)
-TabPly:AddTextBox("Jugador objetivo", function(t) State.KillTarget = t end)
+TabPly:AddSwitch("Fast Punch", function(e)
+    State.FastPunch = e
+    if e then StartFastPunch() end
+end)
+TabPly:AddSwitch("Spam Pack (mantener pack Daño)", function(e)
+    State.SpamPack = e
+    if e then StartSpamPack() end
+end)
+
+-- Elegir objetivo desde una lista
+TabPly:AddLabel("— Elegir objetivo —")
+local ddRefreshing, ddNames = false, {}
+local plyDD = TabPly:AddDropdown("Jugador a matar", function(o)
+    if ddRefreshing or not o then return end
+    State.KillTarget = o
+end)
+
+local function AddPlayerToList(name)
+    if ddNames[name] then return end
+    ddNames[name] = true
+    ddRefreshing = true
+    pcall(function() plyDD:Add(name) end)
+    ddRefreshing = false
+end
+
+local function RefreshPlayerList()
+    local cleared = false
+    ddRefreshing = true
+    pcall(function()
+        if plyDD.Clear then plyDD:Clear(); cleared = true end
+    end)
+    ddRefreshing = false
+    if cleared then ddNames = {} end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then AddPlayerToList(p.Name) end
+    end
+end
+RefreshPlayerList()
+
+Track(Players.PlayerAdded:Connect(function(p) AddPlayerToList(p.Name) end))
+Track(Players.PlayerRemoving:Connect(function(p)
+    ddNames[p.Name] = nil
+    pcall(function() if plyDD.Remove then plyDD:Remove(p.Name) end end)
+end))
+
+TabPly:AddButton("Actualizar lista de jugadores", RefreshPlayerList)
+TabPly:AddTextBox("Jugador objetivo (manual, opcional)", function(t) State.KillTarget = t end)
 TabPly:AddSwitch("Kill al objetivo", function(e) State.KillTargetEnabled = e end)
+
+-- Vida de los jugadores (los más débiles primero)
+local targetLabel
+local healthLabels = {}
+
+local function HealthLine(plr)
+    local char = plr.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then return plr.Name .. ": --" end
+    local mx = hum.MaxHealth
+    local pct = mx > 0 and math.floor(hum.Health / mx * 100 + 0.5) or 0
+    local safe = char:FindFirstChildOfClass("ForceField") and " [safe]" or ""
+    return string.format("%s: %s/%s (%d%%)%s", plr.Name, RenaFmt(hum.Health), RenaFmt(mx), pct, safe)
+end
+
+local function ClearHealthList()
+    SetLabelText(targetLabel, "Objetivo: ninguno")
+    for _, lbl in ipairs(healthLabels) do SetLabelText(lbl, "") end
+end
+
+local function UpdateHealthList()
+    local rows = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player then
+            local hum = p.Character and p.Character:FindFirstChildOfClass("Humanoid")
+            local pct = (hum and hum.MaxHealth > 0) and (hum.Health / hum.MaxHealth) or 2
+            rows[#rows + 1] = { p = p, pct = pct }
+        end
+    end
+    table.sort(rows, function(a, b) return a.pct < b.pct end)
+    for i, lbl in ipairs(healthLabels) do
+        local r = rows[i]
+        SetLabelText(lbl, r and HealthLine(r.p) or "")
+    end
+    local t = State.KillTarget and FindPlayerByName(State.KillTarget)
+    SetLabelText(targetLabel, t and ("Objetivo: " .. HealthLine(t)) or "Objetivo: ninguno")
+end
+
+TabPly:AddLabel("— Vida de jugadores —")
+TabPly:AddSwitch("Ver vida de jugadores", function(e)
+    State.ShowHealth = e
+    if not e then pcall(ClearHealthList) end
+end)
+targetLabel = TabPly:AddLabel("Objetivo: ninguno")
+for i = 1, 10 do healthLabels[i] = TabPly:AddLabel("") end
+
+task.spawn(function()
+    while State.Alive do
+        if State.ShowHealth then pcall(UpdateHealthList) end
+        task.wait(1)
+    end
+end)
 
 -- 6. MISC
 local noclipParts = {}
@@ -1157,6 +1413,7 @@ local function RemoveGui()
 end
 
 local function Destroy()
+    pcall(SetAntiLag, false)
     State.Alive = false
     for k, v in pairs(State) do
         if type(v) == "boolean" and k ~= "Alive" then State[k] = false end
