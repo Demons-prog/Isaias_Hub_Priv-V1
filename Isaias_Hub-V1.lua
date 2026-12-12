@@ -43,7 +43,7 @@ local State = {
     AutoFarmingNormal = false, AutoFarmingRebirth = false, FastRebirth = false,
     AutoKill = false, AutoWhitelistFriends = true,
     AutoKillWhitelist = {}, -- por UserId
-    FastPunch = false, SpamPack = false, ShowHealth = false,
+    FastPunch = false, SpamPack = false, SpamPackType = "dano", ShowHealth = false,
     RebirthBoost = true, BoostTerms = {}, AntiLag = false,
     KillTarget = nil, KillTargetEnabled = false,
     AutoSpinWheel = false, AntiAFK = true,
@@ -469,14 +469,14 @@ local function StartFastPunch()
     end)
 end
 
--- Mantiene equipado el pack de Daño (no reenvía las pets que ya están puestas)
+-- Mantiene equipado el pack elegido (Daño o Vida); no reenvía las pets que ya están puestas
 local spamPackRunning = false
 local function StartSpamPack()
     if spamPackRunning then return end
     spamPackRunning = true
     task.spawn(function()
         while State.Alive and State.SpamPack do
-            pcall(EquipChaosPack, "dano")
+            pcall(EquipChaosPack, State.SpamPackType or "dano")
             task.wait(2)
         end
         spamPackRunning = false
@@ -1209,7 +1209,16 @@ TabPly:AddSwitch("Fast Punch", function(e)
     State.FastPunch = e
     if e then StartFastPunch() end
 end)
-TabPly:AddSwitch("Spam Pack (mantener pack Daño)", function(e)
+local packDD = TabPly:AddDropdown("Pack para Spam Pack", function(o)
+    State.SpamPackType = (o == "Vida") and "vida" or "dano"
+end)
+-- La lista queda seleccionada en la última opción agregada, así que Daño va al final
+for _, o in ipairs({ "Vida", "Daño" }) do
+    pcall(function() packDD:Add(o) end)
+end
+pcall(function() packDD:Set("Daño") end)
+State.SpamPackType = "dano"
+TabPly:AddSwitch("Spam Pack (mantener equipado)", function(e)
     State.SpamPack = e
     if e then StartSpamPack() end
 end)
