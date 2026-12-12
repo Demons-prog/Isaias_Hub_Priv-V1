@@ -45,6 +45,7 @@ local State = {
     AutoKillWhitelist = {}, -- por UserId
     FastPunch = false, SpamPack = false, SpamPackType = "dano", ShowHealth = false,
     RebirthBoost = true, BoostTerms = {}, AntiLag = false,
+    ShowOwnHP = false, ShowBossHP = false,
     KillTarget = nil, KillTargetEnabled = false,
     AutoSpinWheel = false, AntiAFK = true,
     Noclip = false, InfJump = false,
@@ -1026,6 +1027,76 @@ local function StartChristmasSpots()
     end)
 end
 
+-- === BARRAS DE VIDA (tu personaje + bosses) ===
+-- Todo va dentro de la tabla HP para no pasar el límite de variables locales de Lua.
+local HP = { ownBar = nil, bossBars = setmetatable({}, { __mode = "k" }), maxSeen = setmetatable({}, { __mode = "k" }) }
+local HP_SUFFIXES = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+
+-- Abrevia como en el juego: 800Qa, 1.5T, 25K...
+function HP.Format(n)
+    n = tonumber(n) or 0
+    local neg = n < 0
+    n = math.abs(n)
+    local i = 1
+    while n >= 1000 and i < #HP_SUFFIXES do
+        n = n / 1000
+        i = i + 1
+    end
+    local s
+    if i == 1 then s = tostring(math.floor(n))
+    else s = string.format("%.2f", n):gsub("%.?0+$", "") end
+    return (neg and "-" or "") .. s .. HP_SUFFIXES[i]
+end
+
+function HP.Make(adornee, width)
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "IsaiasHP"; bb.Adornee = adornee; bb.AlwaysOnTop = true
+    bb.Size = UDim2.fromOffset(width or 120, 22); bb.StudsOffset = Vector3.new(0, 3, 0)
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1, 1); bg.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    bg.BorderSizePixel = 0; bg.Parent = bb
+    local fill = Instance.new("Frame")
+    fill.Name = "Fill"; fill.Size = UDim2.fromScale(1, 1); fill.BorderSizePixel = 0
+    fill.BackgroundColor3 = Color3.fromRGB(60, 200, 80); fill.Parent = bg
+    local txt = Instance.new("TextLabel")
+    txt.Name = "Txt"; txt.Size = UDim2.fromScale(1, 1); txt.BackgroundTransparency = 1
+    txt.TextColor3 = Color3.new(1, 1, 1); txt.TextStrokeTransparency = 0.5
+    txt.TextScaled = true; txt.Font = Enum.Font.GothamBold; txt.Parent = bg
+    bb.Parent = adornee
+    return bb
+end
+
+function HP.Update(bb, cur, max)
+    local fill, txt = bb:FindFirstChild("Fill", true), bb:FindFirstChild("Txt", true)
+    if not (fill and txt) then return end
+    local frac = (max and max > 0) and math.clamp(cur / max, 0, 1) or 0
+    fill.Size = UDim2.fromScale(frac, 1)
+    fill.BackgroundColor3 = Color3.fromRGB(math.floor(220 * (1 - frac) + 40), math.floor(200 * frac + 20), 40)
+    txt.Text = HP.Format(cur) .. " / " .. HP.Format(max or 0)
+end
+
+function HP.BossMax(boss, hp)
+    local s = boss:FindFirstChild("stats")
+    local m = s and (s:FindFirstChild("MaxHealth") or s:FindFirstChild("MaxHP"))
+    if m and m:IsA("ValueBase") and type(m.Value) == "number" then return m.Value end
+    local hum = boss:FindFirstChildOfClass("Humanoid")
+    if hum and not (s and s:FindFirstChild("Health")) then return hum.MaxHealth end
+    HP.maxSeen[boss] = math.max(HP.maxSeen[boss] or 0, hp) -- sin dato de máximo: usa el mayor visto
+    return HP.maxSeen[boss]
+end
+
+function HP.ClearBossBars()
+    for b, bb in pairs(HP.bossBars) do
+        pcall(function() bb:Destroy() end)
+        HP.bossBars[b] = nil
+    end
+end
+
+function HP.ClearBars()
+    if HP.ownBar then pcall(function() HP.ownBar:Destroy() end); HP.ownBar = nil end
+    HP.ClearBossBars()
+end
+
 -- === ANTI LAG (pantalla negra) ===
 local antiLagGui = nil
 
@@ -1175,6 +1246,10 @@ local TabBoss = window:AddTab("Bosses")
 TabBoss:AddSwitch("Auto Farm Boss Arena", function(e)
     State.AutoFarmBoss = e
     if e then StartBossFarm() end
+end)
+TabBoss:AddSwitch("Mostrar vida de bosses", function(e)
+    State.ShowBossHP = e
+    if not e then HP.ClearBossBars() end
 end)
 TabBoss:AddLabel("— Bosses a farmear —")
 for _, boss in ipairs({ "Boss1", "Boss2", "Boss3", "Boss4", "Boss5", "RainbowBoss" }) do
@@ -1332,6 +1407,7 @@ TabMisc:AddSwitch("Noclip", function(e)
     if e then RefreshNoclipParts() end
 end)
 TabMisc:AddSwitch("Salto infinito", function(e) State.InfJump = e end)
+TabMisc:AddSwitch("Barra de vida sobre mi cabeza", function(e) State.ShowOwnHP = e end)
 Switch(TabMisc, "Anti AFK", true, function(e) State.AntiAFK = e end)
 TabMisc:AddSwitch("Auto Spin Wheel", function(e) State.AutoSpinWheel = e end)
 TabMisc:AddTextBox("WalkSpeed", function(t)
@@ -1423,6 +1499,7 @@ end
 
 local function Destroy()
     pcall(SetAntiLag, false)
+    pcall(HP.ClearBars)
     State.Alive = false
     for k, v in pairs(State) do
         if type(v) == "boolean" and k ~= "Alive" then State[k] = false end
@@ -1546,6 +1623,45 @@ task.spawn(function()
             RenaSave()
         end
         task.wait(3)
+    end
+end)
+
+-- === ACTUALIZAR BARRAS DE VIDA ===
+task.spawn(function()
+    while State.Alive do
+        pcall(function()
+            local char = GetCharacter()
+            local hum = GetHum()
+            local head = char and char:FindFirstChild("Head")
+            if State.ShowOwnHP and hum and head then
+                if not HP.ownBar or HP.ownBar.Adornee ~= head or not HP.ownBar.Parent then
+                    if HP.ownBar then HP.ownBar:Destroy() end
+                    HP.ownBar = HP.Make(head, 130)
+                end
+                HP.Update(HP.ownBar, hum.Health, hum.MaxHealth)
+            elseif HP.ownBar then
+                HP.ownBar:Destroy(); HP.ownBar = nil
+            end
+
+            if State.ShowBossHP then
+                for _, b in ipairs(GetBossList()) do
+                    local hpv = GetBossHealth(b)
+                    local base = b:FindFirstChild("Head", true) or b:FindFirstChild("BossDamageHitbox", true)
+                        or b.PrimaryPart or b:FindFirstChildWhichIsA("BasePart", true)
+                    if hpv and base then
+                        local bb = HP.bossBars[b]
+                        if not bb or bb.Adornee ~= base or not bb.Parent then
+                            if bb then bb:Destroy() end
+                            bb = HP.Make(base, 160)
+                            bb.StudsOffset = Vector3.new(0, 6, 0)
+                            HP.bossBars[b] = bb
+                        end
+                        HP.Update(bb, hpv, HP.BossMax(b, hpv))
+                    end
+                end
+            end
+        end)
+        task.wait(0.2)
     end
 end)
 
