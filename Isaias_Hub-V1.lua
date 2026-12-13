@@ -1,10 +1,17 @@
 --==================================================
 -- ISAÍAS HUB PRIV v2 (ELERIUM) - Optimizado
 -- UI: Elerium v2 | Créditos: Isaías
--- Novedades: medidor de ping/FPS, remotes y objetos en caché,
--- menos escaneos del workspace, bucles más ligeros.
--- + Fast Punch, vida de jugadores, selector de objetivo, Spam Pack,
---   pet/aura 2x al renacer y Anti Lag (pantalla negra).
+--
+-- ÍNDICE (busca el título con Ctrl+F)
+--   JUEGO / ESTADO / CARGAR ELERIUM / UTILIDADES
+--   REPS · PETS · PET/AURA 2x · FAST PUNCH · BOSSES · REBIRTH
+--   JUGADORES / KILL · CONTADOR DE RENAS · EVENTO DE NAVIDAD
+--   BARRAS DE VIDA · ANTI LAG · VENTANA ARRASTRABLE · CALCULADORA
+--   TELEPORT A PORTALES · GIMNASIO CERO · OPTIMIZAR RENDIMIENTO
+--   UI (pestañas) · CONEXIONES y bucles
+--
+-- Los módulos nuevos usan una sola tabla cada uno (PORTAL, GYM, PERF)
+-- para mantener el orden y no pasar el límite de variables locales de Lua.
 --==================================================
 
 local env = (getgenv and getgenv()) or _G
@@ -402,7 +409,7 @@ local function EquipOwned(matchFn, count)
     local equipped = GetEquippedSet()
     local n, targets = 0, {}
     local function visit(item)
-        if n < count and matchFn(string.lower(item.Name)) then
+        if n < count and matchFn(string.lower(item.Name), item) then
             if not equipped[item] then CallRemote(eq, "equipPet", item) end
             n = n + 1
             targets[#targets + 1] = item
@@ -426,20 +433,63 @@ local function AnyEquipped(list)
     return false
 end
 
--- Automático: equipa cualquier pet/aura con "rebirth" o "renac" en el nombre (hasta 12). Sin opciones.
+-- Un pet/aura es "de renacimientos" si lo dice el nombre o si su perksFolder tiene un perk con "rebirth"
+local function IsRebirthItem(name, item)
+    if string.find(name, "rebirth", 1, true) or string.find(name, "renac", 1, true) then return true end
+    local pf = item and item:FindFirstChild("perksFolder")
+    if pf then
+        for _, c in ipairs(pf:GetChildren()) do
+            if string.find(string.lower(c.Name), "rebirth", 1, true) then return true end
+        end
+    end
+    return false
+end
+
+-- Auras (powerUpsFolder): se equipan con equipPowerUpEvent; se confirma con equippedPowerUp.
+-- El formato exacto del remote (FireServer("equipPowerUp", aura)) NO está confirmado: si no se equipa, avisa.
+local auraWarned = false
+local function EquipRebirthAura()
+    local folder = player:FindFirstChild("powerUpsFolder")
+    local ev = player:FindFirstChild("equipPowerUpEvent")
+    if not folder or not ev then return false end
+    local current = player:FindFirstChild("equippedPowerUp")
+    local function try(aura)
+        if not IsRebirthItem(string.lower(aura.Name), aura) then return false end
+        if current and current.Value == aura then return true end
+        pcall(function() ev:FireServer("equipPowerUp", aura) end)
+        task.wait(0.3)
+        if current and current.Value ~= aura and not auraWarned then
+            auraWarned = true
+            Notify("Rebirth", "Encontré un aura de renacimientos pero el juego no la equipó (formato del remote sin confirmar).")
+        end
+        return true
+    end
+    for _, child in ipairs(folder:GetChildren()) do
+        if child:IsA("Folder") then
+            for _, aura in ipairs(child:GetChildren()) do
+                if try(aura) then return true end
+            end
+        elseif try(child) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Automático: equipa cualquier pet/aura de renacimientos (hasta 12 pets). Sin opciones.
 -- Reintenta hasta 3 veces y espera a que el juego los marque como equipados antes de seguir.
 local function EquipRebirthBoost()
     local found = 0
     for _ = 1, 3 do
-        local n, targets = EquipOwned(function(name)
-            return string.find(name, "rebirth", 1, true) ~= nil or string.find(name, "renac", 1, true) ~= nil
-        end, 12)
+        local n, targets = EquipOwned(IsRebirthItem, 12)
         found = n
         if n == 0 or AnyEquipped(targets) then break end
         task.wait(0.25)
         if AnyEquipped(targets) then break end
     end
-    if found == 0 and not boostWarned then
+    local auraOk = false
+    pcall(function() auraOk = EquipRebirthAura() end)
+    if found == 0 and not auraOk and not boostWarned then
         boostWarned = true
         Notify("Rebirth", "No se encontró ningún pet/aura de renacimientos en tu inventario.")
     end
@@ -1166,6 +1216,303 @@ local function SetAntiLag(on)
     end
 end
 
+-- === TELEPORT A PORTALES ===
+-- Busca en el mapa todo lo que se llame "portal" (y objetos con tags que lo contengan).
+local PORTAL = { List = {}, Items = {}, Selected = nil }
+
+local function HasWord(inst, words)
+    local n = string.lower(inst.Name)
+    for _, w in ipairs(words) do
+        if string.find(n, w, 1, true) then return true end
+    end
+    return false
+end
+
+-- true si ningún ancestro (Model/Part) coincide también: así cada portal sale una sola vez
+local function IsTopmostMatch(inst, words)
+    local p = inst.Parent
+    while p and p ~= Workspace do
+        if (p:IsA("Model") or p:IsA("BasePart")) and HasWord(p, words) then return false end
+        p = p.Parent
+    end
+    return true
+end
+
+-- "zeroDegreesGymCircle" -> "Zero Degrees Gym Circle"
+local function PrettyName(n)
+    local s = n:gsub("(%l)(%u)", "%1 %2")
+    s = s:gsub("^%l", string.upper)
+    return s
+end
+
+-- Fuentes reales del juego: Workspace.areaCircles (portales de áreas), Workspace.areaTeleportParts
+-- y objetos con el tag "Portal". Si no hay ninguno, cae al escaneo por nombre.
+function PORTAL.Scan()
+    local found, seen = {}, {}
+    local function add(inst)
+        if inst and not seen[inst] and #found < 60 then
+            seen[inst] = true
+            local base = PrettyName(inst.Name)
+            if string.find(string.lower(inst.Name), "^areacircle") then -- nombre genérico: usa el cartel si existe
+                local lbl = inst:FindFirstChild("priceLabel", true)
+                if lbl and lbl:IsA("TextLabel") and lbl.Text ~= "" then base = base .. " - " .. string.sub(lbl.Text, 1, 24) end
+            end
+            found[#found + 1] = { inst = inst, base = base }
+        end
+    end
+    for _, folderName in ipairs({ "areaCircles", "areaTeleportParts" }) do
+        local f = Workspace:FindFirstChild(folderName)
+        if f then
+            for _, c in ipairs(f:GetChildren()) do
+                if c:IsA("Model") or c:IsA("BasePart") then add(c) end
+            end
+        end
+    end
+    for _, o in ipairs(TaggedInWorkspace("Portal")) do add(o) end
+    if #found == 0 then return PORTAL.ScanByName() end
+    local counts, out = {}, {}
+    for _, it in ipairs(found) do
+        counts[it.base] = (counts[it.base] or 0) + 1
+        local label = counts[it.base] == 1 and it.base or (it.base .. " (" .. counts[it.base] .. ")")
+        out[#out + 1] = { label = label, inst = it.inst }
+    end
+    PORTAL.List = out
+    return out
+end
+
+function PORTAL.ScanByName()
+    local words, found, seen = { "portal" }, {}, {}
+    local list = Workspace:GetDescendants()
+    for i, d in ipairs(list) do
+        if (d:IsA("Model") or d:IsA("BasePart")) and HasWord(d, words) and IsTopmostMatch(d, words) then
+            seen[d] = true
+            found[#found + 1] = d
+            if #found >= 60 then break end
+        end
+        if i % 4000 == 0 then task.wait() end -- no congela el juego en mapas grandes
+    end
+    for _, tag in ipairs(CollectionService:GetAllTags()) do
+        if string.find(string.lower(tag), "portal", 1, true) then
+            for _, o in ipairs(TaggedInWorkspace(tag)) do
+                if not seen[o] and #found < 60 then seen[o] = true; found[#found + 1] = o end
+            end
+        end
+    end
+    -- nombres únicos para el menú
+    local counts, out = {}, {}
+    for _, inst in ipairs(found) do
+        local base = inst.Name
+        counts[base] = (counts[base] or 0) + 1
+        local label = counts[base] == 1 and base or (base .. " (" .. counts[base] .. ")")
+        out[#out + 1] = { label = label, inst = inst }
+    end
+    PORTAL.List = out
+    return out
+end
+
+-- onTop = false: te deja junto al portal sin cruzarlo | true: te pone encima (lo activa)
+function PORTAL.GoTo(label, onTop)
+    for _, it in ipairs(PORTAL.List) do
+        if it.label == label then
+            local pos = it.inst.Parent and PosOf(it.inst)
+            local target = pos and (onTop and pos or (pos + Vector3.new(6, 0, 0)))
+            if target and TeleportToPos(target, onTop and 3 or 4) then
+                Notify("Teleport", (onTop and "Entrando a: " or "Estás junto a: ") .. label)
+            else
+                Notify("Teleport", label .. " ya no está disponible. Reescanea.")
+            end
+            return
+        end
+    end
+end
+
+-- === GIMNASIO CERO (Auto Squat / Auto Lift) ===
+-- Las máquinas viven en Workspace.machinesFolder. Se buscan las de squat/lift y se prefieren las que
+-- tengan "zero/zd/cero/frost/degree" en su nombre o en el de algún contenedor.
+local GYM = { Mode = nil, Running = false }
+local GYM_ZERO_WORDS = { "zero", "zd", "cero", "frost", "degree" }
+local GYM_KIND_WORDS = { squat = { "squat" }, lift = { "lift" } }
+
+-- Devuelve (máquinas del gimnasio cero, todas las que coinciden con squat/lift)
+function GYM.Machines(kind)
+    local words = GYM_KIND_WORDS[kind]
+    local root = Workspace:FindFirstChild("machinesFolder") or Workspace
+    local all, zero = {}, {}
+    for i, d in ipairs(root:GetDescendants()) do
+        if (d:IsA("Model") or d:IsA("BasePart")) and HasWord(d, words) and IsTopmostMatch(d, words) then
+            all[#all + 1] = d
+            local p = d
+            while p and p ~= Workspace do
+                if HasWord(p, GYM_ZERO_WORDS) then zero[#zero + 1] = d; break end
+                p = p.Parent
+            end
+        end
+        if i % 4000 == 0 then task.wait() end
+    end
+    return zero, all
+end
+
+function GYM.Use(machine)
+    FirePromptsIn(machine)
+    if type(fireclickdetector) == "function" then
+        for _, d in ipairs(machine:GetDescendants()) do
+            if d:IsA("ClickDetector") then pcall(fireclickdetector, d) end
+        end
+    end
+end
+
+function GYM.Start(kind)
+    GYM.Mode = kind
+    if GYM.Running then return end
+    GYM.Running = true
+    task.spawn(function()
+        local machines, scannedAt, warned, lastMode, current, usedAt = {}, 0, false, nil, nil, 0
+        while State.Alive and GYM.Mode do
+            pcall(function()
+                if lastMode ~= GYM.Mode then lastMode, machines, current, warned = GYM.Mode, {}, nil, false end
+                if #machines == 0 or os.clock() - scannedAt > 20 then
+                    machines = GYM.Machines(GYM.Mode)
+                    scannedAt = os.clock()
+                end
+                if #machines == 0 then
+                    if not warned then
+                        warned = true
+                        Notify("Gimnasio Cero", "No encontré máquinas de " .. GYM.Mode .. " en el gimnasio. Reintentando...")
+                    end
+                    task.wait(2)
+                    return
+                end
+                local hrp = GetHRP()
+                if not hrp then return end
+                if not (current and current.Parent) then -- elige la máquina más cercana
+                    local bestD = math.huge
+                    current = nil
+                    for _, m in ipairs(machines) do
+                        local pos = m.Parent and PosOf(m)
+                        local d = pos and (hrp.Position - pos).Magnitude or math.huge
+                        if d < bestD then current, bestD = m, d end
+                    end
+                end
+                if not current then return end
+                local pos = PosOf(current)
+                local inUse = player:FindFirstChild("machineInUse") -- el juego lo llena cuando estás en una máquina
+                local using = inUse and inUse.Value ~= nil
+                if pos and (hrp.Position - pos).Magnitude > 10 then
+                    TeleportToPos(pos, 3)
+                    task.wait(0.25)
+                    GYM.Use(current)
+                    usedAt = os.clock()
+                elseif not using and os.clock() - usedAt > 2 then -- no estás en la máquina: actívala otra vez
+                    GYM.Use(current)
+                    usedAt = os.clock()
+                end
+                FireRep(30)
+            end)
+            task.wait(0.05)
+        end
+        GYM.Running = false
+    end)
+end
+
+-- === OPTIMIZAR RENDIMIENTO ===
+-- Apaga partículas, trails, humo/fuego y efectos de Lighting. Se puede revertir con el mismo interruptor.
+local PERF = { On = false, Saved = setmetatable({}, { __mode = "k" }), Shadows = nil, Decoration = nil }
+local PERF_CLASSES = { "ParticleEmitter", "Trail", "Beam", "Smoke", "Fire", "Sparkles",
+    "BlurEffect", "BloomEffect", "SunRaysEffect", "DepthOfFieldEffect" }
+
+local function IsPerfTarget(d)
+    for _, c in ipairs(PERF_CLASSES) do
+        if d:IsA(c) then return true end
+    end
+    return false
+end
+
+function PERF.Apply(on)
+    PERF.On = on and true or false
+    task.spawn(function()
+        if PERF.On then
+            PERF.Shadows = Lighting.GlobalShadows
+            pcall(function() Lighting.GlobalShadows = false end)
+            pcall(function()
+                local t = Workspace.Terrain
+                PERF.Decoration = t.Decoration
+                t.Decoration = false
+            end)
+            for _, root in ipairs({ Workspace, Lighting }) do
+                for i, d in ipairs(root:GetDescendants()) do
+                    if not PERF.On then return end
+                    if IsPerfTarget(d) and d.Enabled then
+                        PERF.Saved[d] = true
+                        d.Enabled = false
+                    end
+                    if i % 1500 == 0 then task.wait() end
+                end
+            end
+        else
+            if PERF.Shadows ~= nil then pcall(function() Lighting.GlobalShadows = PERF.Shadows end) end
+            pcall(function() if PERF.Decoration ~= nil then Workspace.Terrain.Decoration = PERF.Decoration end end)
+            for d in pairs(PERF.Saved) do
+                if d.Parent then pcall(function() d.Enabled = true end) end
+                PERF.Saved[d] = nil
+            end
+        end
+    end)
+end
+
+-- === ESPÍA DE REMOTES ===
+-- Registra los remotes que dispara el juego (con sus argumentos) para ver cómo funciona una compra.
+-- Uso: activa el interruptor, compra UNA vez a mano y pulsa "Copiar registro".
+local SPY = { Active = false, Log = {}, Label = nil }
+local SPY_IGNORE = {
+    muscleEvent = true, bodyMovementEvent = true, guiDamageEvent = true, Fps = true, Data = true,
+    Emit = true, LiveRequest = true, LiveResponse = true, getServerTimeRemote = true, Update = true,
+}
+
+function SPY.Fmt(v, depth)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "Instance" then return "<" .. v.ClassName .. " " .. v:GetFullName() .. ">" end
+    if t == "string" then return string.format("%q", v) end
+    if t == "table" then
+        if depth >= 2 then return "{...}" end
+        local parts = {}
+        for k, x in pairs(v) do parts[#parts + 1] = "[" .. tostring(k) .. "]=" .. SPY.Fmt(x, depth + 1) end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return tostring(v)
+end
+
+function SPY.Record(remote, method, ...)
+    local args = table.pack(...)
+    local parts = {}
+    for i = 1, args.n do parts[i] = SPY.Fmt(args[i]) end
+    local line = string.format("%s:%s(%s)", remote:GetFullName(), method, table.concat(parts, ", "))
+    SPY.Log[#SPY.Log + 1] = line
+    if #SPY.Log > 300 then table.remove(SPY.Log, 1) end
+    print("[Espía] " .. line)
+    if SPY.OnRecord then pcall(SPY.OnRecord, "Último: " .. string.sub(remote.Name .. " (" .. method .. ")", 1, 60)) end
+end
+
+-- El hook se instala una sola vez por sesión del ejecutor; apunta siempre al SPY actual
+function SPY.Install()
+    if not (hookmetamethod and getnamecallmethod and newcclosure) then return false end
+    env.IsaiasSpyTarget = SPY
+    if env.IsaiasSpyHooked then return true end
+    env.IsaiasSpyHooked = true
+    local old
+    old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local spy = env.IsaiasSpyTarget
+        if spy and spy.Active then
+            local method = getnamecallmethod()
+            if (method == "FireServer" or method == "InvokeServer") and typeof(self) == "Instance" and not SPY_IGNORE[self.Name] then
+                pcall(spy.Record, self, method, ...)
+            end
+        end
+        return old(self, ...)
+    end))
+    return true
+end
+
 -- === VENTANA ARRASTRABLE (mouse y táctil) ===
 -- Arrastra la ventana tomándola de la barra de arriba o del título.
 local function EnableWindowDrag()
@@ -1683,6 +2030,146 @@ TabCalc:AddButton("Reiniciar calculadora", function()
     Notify("Calculadora", "Reiniciada.")
 end)
 
+-- 8c. TELEPORTS (portales)
+local TabTp = window:AddTab("Teleports")
+TabTp:AddLabel("— Portales del mapa —")
+local portalLabel = TabTp:AddLabel("Escaneando portales...")
+local portalDD = TabTp:AddDropdown("Elegir portal (te lleva junto a él)", function(label)
+    PORTAL.Selected = label
+    PORTAL.GoTo(label, false)
+end)
+TabTp:AddButton("Entrar al portal elegido (pisarlo)", function()
+    if PORTAL.Selected then PORTAL.GoTo(PORTAL.Selected, true)
+    else Notify("Teleport", "Elige primero un portal en el menú.") end
+end)
+
+function PORTAL.Refresh()
+    for _, o in ipairs(PORTAL.Items) do pcall(function() o:Remove() end) end
+    PORTAL.Items = {}
+    local list = PORTAL.Scan()
+    for _, it in ipairs(list) do
+        local _, objData = portalDD:Add(it.label)
+        PORTAL.Items[#PORTAL.Items + 1] = objData
+    end
+    SetLabelText(portalLabel, #list > 0 and (#list .. " portales encontrados") or "No se encontró ningún portal.")
+end
+
+TabTp:AddButton("Reescanear portales", function() task.spawn(PORTAL.Refresh) end)
+task.spawn(PORTAL.Refresh)
+
+-- 8d. GIMNASIO CERO
+local TabGym = window:AddTab("Gimnasio Cero")
+TabGym:AddLabel("Gimnasio de cero grados (lado izq. y der.)")
+local gymSwitches = {}
+local function GymSwitch(title, kind)
+    gymSwitches[kind] = TabGym:AddSwitch(title, function(e)
+        if e then
+            for k, other in pairs(gymSwitches) do -- una máquina a la vez
+                if k ~= kind then pcall(function() other:Set(false) end) end
+            end
+            GYM.Start(kind)
+        elseif GYM.Mode == kind then
+            GYM.Mode = nil
+        end
+    end)
+end
+GymSwitch("Auto Squat Cero", "squat")
+GymSwitch("Auto Lift Cero", "lift")
+TabGym:AddButton("Ver máquinas encontradas", function()
+    task.spawn(function()
+        local sz, sa = GYM.Machines("squat")
+        local lz, la = GYM.Machines("lift")
+        Notify("Gimnasio Cero", string.format("Squat: %d cero (%d en total) | Lift: %d cero (%d en total)", #sz, #sa, #lz, #la))
+        for _, m in ipairs(sa) do print("[Gimnasio] squat:", m:GetFullName()) end -- consola F9
+        for _, m in ipairs(la) do print("[Gimnasio] lift:", m:GetFullName()) end
+    end)
+end)
+
+-- 8f. STATS DE JUGADORES (solo datos públicos del tablero: fuerza, rebirths, durabilidad y kills)
+local TabStats = window:AddTab("Stats")
+local PSTATS = { Active = false, Labels = {}, Header = nil }
+
+function PSTATS.Value(plr, name)
+    local v = plr:FindFirstChild(name)
+    if not v then
+        local ls = plr:FindFirstChild("leaderstats")
+        v = ls and ls:FindFirstChild(name)
+    end
+    return v and ToNum(v.Value) or 0
+end
+
+function PSTATS.Refresh()
+    local rows = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= player then
+            rows[#rows + 1] = {
+                name = string.sub(plr.DisplayName, 1, 12),
+                str = PSTATS.Value(plr, "Strength"), reb = PSTATS.Value(plr, "Rebirths"),
+                dur = PSTATS.Value(plr, "Durability"), kills = PSTATS.Value(plr, "Kills"),
+            }
+        end
+    end
+    table.sort(rows, function(a, b) return a.str > b.str end)
+    SetLabelText(PSTATS.Header, #rows .. " jugadores (top " .. #PSTATS.Labels .. " por fuerza)")
+    for i, lbl in ipairs(PSTATS.Labels) do
+        local r = rows[i]
+        SetLabelText(lbl, r and string.format("%s | Fza %s | Reb %s | Dura %s | Kills %s",
+            r.name, HP.Format(r.str), HP.Format(r.reb), HP.Format(r.dur), HP.Format(r.kills)) or "")
+    end
+end
+
+TabStats:AddSwitch("Ver stats de los demás jugadores", function(e)
+    PSTATS.Active = e
+    if e then
+        pcall(PSTATS.Refresh)
+    else
+        SetLabelText(PSTATS.Header, "Apagado")
+        for _, lbl in ipairs(PSTATS.Labels) do SetLabelText(lbl, "") end
+    end
+end)
+PSTATS.Header = TabStats:AddLabel("Apagado")
+for i = 1, 15 do PSTATS.Labels[i] = TabStats:AddLabel("") end
+task.spawn(function()
+    while State.Alive do
+        if PSTATS.Active then pcall(PSTATS.Refresh) end
+        task.wait(2)
+    end
+end)
+
+-- 8e. ESPÍA DE REMOTES
+local TabSpy = window:AddTab("Espía")
+TabSpy:AddLabel("Para sacar cómo se hace una compra:")
+TabSpy:AddLabel("1) Activa  2) Compra una vez a mano  3) Copia")
+local spySwitch
+spySwitch = TabSpy:AddSwitch("Capturar remotes", function(e)
+    if e then
+        if SPY.Install() then
+            SPY.Active = true
+        else
+            SPY.Active = false
+            Notify("Espía", "Tu ejecutor no soporta hookmetamethod.")
+            pcall(function() spySwitch:Set(false) end)
+        end
+    else
+        SPY.Active = false
+    end
+end)
+SPY.Label = TabSpy:AddLabel("Último: -")
+SPY.OnRecord = function(text) SetLabelText(SPY.Label, text) end
+TabSpy:AddButton("Copiar registro al portapapeles", function()
+    if #SPY.Log == 0 then return Notify("Espía", "El registro está vacío.") end
+    if setclipboard then
+        setclipboard(table.concat(SPY.Log, "\n"))
+        Notify("Espía", #SPY.Log .. " líneas copiadas.")
+    else
+        Notify("Espía", "Sin portapapeles: míralas en la consola (F9).")
+    end
+end)
+TabSpy:AddButton("Borrar registro", function()
+    SPY.Log = {}
+    SetLabelText(SPY.Label, "Último: -")
+end)
+
 -- 9. AJUSTES
 local TabSet = window:AddTab("Ajustes")
 TabSet:AddSwitch("Modo bajos gráficos", function(e)
@@ -1695,6 +2182,8 @@ end)
 TabSet:AddButton("Reconectar al servidor", function()
     pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
 end)
+
+TabSet:AddSwitch("Optimizar rendimiento (sin partículas ni efectos)", function(e) PERF.Apply(e) end)
 
 local function RemoveGui()
     pcall(function()
@@ -1711,6 +2200,9 @@ local function Destroy()
     pcall(SetAntiLag, false)
     pcall(HP.ClearBars)
     pcall(CALC.Save)
+    GYM.Mode = nil
+    SPY.Active = false
+    pcall(PERF.Apply, false)
     State.Alive = false
     for k, v in pairs(State) do
         if type(v) == "boolean" and k ~= "Alive" then State[k] = false end
